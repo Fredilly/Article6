@@ -6,7 +6,10 @@ import {
   createSalesOrganization,
   listSalesOrganizations,
 } from "../../../lib/sales-store";
-import { upsertSalesWebServiceProfile } from "../../../lib/sales-web-services";
+import {
+  getSalesWebServiceProfile,
+  upsertSalesWebServiceProfile,
+} from "../../../lib/sales-web-services";
 import {
   buildWebLeadSummary,
   matchesDomain,
@@ -43,17 +46,40 @@ async function resolveOrganization(lead: { company: string; website: string }) {
 
 async function recordLead(lead: WebLeadInput) {
   const summary = buildWebLeadSummary(lead);
-  const { organization, created } = await createSalesOrganization({
-    name: lead.company,
-    domain: webLeadDomain(lead.website),
-    ...(lead.country ? { country: lead.country } : {}),
-    experiment: "WEB_SERVICES",
-    notes: summary,
-  });
+  let organization: Awaited<ReturnType<typeof createSalesOrganization>>["organization"];
+  let created: boolean;
+  try {
+    ({ organization, created } = await createSalesOrganization({
+      name: lead.company,
+      domain: webLeadDomain(lead.website),
+      ...(lead.country ? { country: lead.country } : {}),
+      experiment: "WEB_SERVICES",
+      notes: summary,
+    }));
+  } catch (error) {
+    // Two imports of the same domain can race between the lookup and the insert.
+    // Re-read rather than failing: the loser of the race still has to record its
+    // evidence, which the duplicate path below does.
+    const existing = await resolveOrganization(lead);
+    if (!existing) throw error;
+    organization = existing;
+    created = false;
+  }
   if (organization.experiment !== "WEB_SERVICES") {
     return { conflict: true as const, organization };
   }
-  if (!created) return { duplicate: true as const, organization };
+
+  // Evidence freshness: never let an older observation overwrite a newer one.
+  // lastVerifiedAt means "when the evidence was observed", not "when it was imported".
+  const verifiedAt = `${lead.evidenceVerifiedAt}T00:00:00.000Z`;
+  const profile = await getSalesWebServiceProfile(organization.id);
+  if (profile?.lastVerifiedAt) {
+    const stored = Date.parse(profile.lastVerifiedAt);
+    const incoming = Date.parse(verifiedAt);
+    if (Number.isFinite(stored) && Number.isFinite(incoming) && incoming < stored) {
+      return { stale: true as const, organization, storedLastVerifiedAt: profile.lastVerifiedAt };
+    }
+  }
 
   let contactId: string | null = null;
   if (lead.contactName || lead.contactEmail || lead.contactPhone) {
@@ -77,23 +103,44 @@ async function recordLead(lead: WebLeadInput) {
     }
   }
 
-  await upsertSalesWebServiceProfile(organization.id, {
-    websiteUrl: lead.website,
-    ...(lead.service ? { serviceHypotheses: [lead.service] } : {}),
-    lastVerifiedAt: new Date().toISOString(),
-    nextAction: lead.nextAction,
-  });
-  await addSalesInteraction({
-    organizationId: organization.id,
-    ...(contactId ? { contactId } : {}),
-    channel: "OTHER",
-    direction: "OUTBOUND",
-    interactionType: "NOTE",
-    occurredAt: new Date().toISOString(),
-    subject: "Outbound research - " + lead.sourceTitle,
-    summary,
-  });
-  return { organization, contactId };
+  // Partial-write safety: the organisation exists at this point, so a failure
+  // here is recoverable by replaying the same request — the duplicate path
+  // completes whatever is missing instead of dropping the lead.
+  try {
+    await upsertSalesWebServiceProfile(organization.id, {
+      websiteUrl: lead.website,
+      ...(lead.service ? { serviceHypotheses: [lead.service] } : {}),
+      lastVerifiedAt: verifiedAt,
+      nextAction: lead.nextAction,
+    });
+  } catch (error) {
+    console.error("[web-lead-ingest] profile write failed", {
+      organizationId: organization.id,
+      message: error instanceof Error ? error.message : "unknown",
+    });
+    return { partial: true as const, organization, contactId, failedStep: "profile" };
+  }
+
+  try {
+    await addSalesInteraction({
+      organizationId: organization.id,
+      ...(contactId ? { contactId } : {}),
+      channel: "OTHER",
+      direction: "OUTBOUND",
+      interactionType: "NOTE",
+      occurredAt: verifiedAt,
+      subject: "Outbound research - " + lead.sourceTitle,
+      summary,
+      externalReference: `web-lead-ingest:${webLeadKey(lead)}:${lead.evidenceVerifiedAt}`,
+    });
+  } catch (error) {
+    console.error("[web-lead-ingest] interaction write failed", {
+      organizationId: organization.id,
+      message: error instanceof Error ? error.message : "unknown",
+    });
+    return { partial: true as const, organization, contactId, failedStep: "interaction" };
+  }
+  return { organization, contactId, duplicate: !created };
 }
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
@@ -162,6 +209,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const created: Array<Record<string, unknown>> = [];
   const duplicates: Array<Record<string, unknown>> = [];
   const rejected: Array<Record<string, unknown>> = [];
+  const partial: Array<Record<string, unknown>> = [];
   const processed = new Map<string, string>();
 
   for (const [index, lead] of Array.from(leads.entries())) {
@@ -182,6 +230,28 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       const result = await recordLead(lead);
       if ("conflict" in result && result.conflict) {
         return res.status(409).json({ error: CROSS_EXPERIMENT_ERROR });
+      }
+      if ("stale" in result && result.stale) {
+        rejected.push({
+          index,
+          id: result.organization.id,
+          company: result.organization.name,
+          reason: "Evidence is older than the last verified date held in the CRM; re-check the live site before re-importing.",
+          storedLastVerifiedAt: result.storedLastVerifiedAt,
+        });
+        continue;
+      }
+      if ("partial" in result && result.partial) {
+        partial.push({
+          index,
+          id: result.organization.id,
+          company: result.organization.name,
+          contactId: result.contactId,
+          failedStep: result.failedStep,
+          reason: "Organisation written, but a later step failed. Replay the same request to complete it.",
+        });
+        processed.set(key, result.organization.id);
+        continue;
       }
       if ("duplicate" in result && result.duplicate) {
         duplicates.push({
@@ -217,6 +287,6 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     }
   }
 
-  const status = created.length ? 201 : 200;
-  return res.status(status).json({ created, duplicates, rejected });
+  const status = partial.length ? 207 : created.length ? 201 : 200;
+  return res.status(status).json({ created, duplicates, rejected, partial });
 }

@@ -16,6 +16,16 @@ export const WEB_LEAD_MAX_PER_BATCH = 10;
  */
 export const WEB_LEAD_SERVICES = ["GEO_VISIBILITY", "WEBSITE_REDESIGN"] as const;
 
+/**
+ * How the evidence was obtained. A hypothesis is allowed in the CRM but must
+ * never read as a measurement: field checks have already caught "no contact
+ * page" imported as though it meant "no way to enquire", on sites that do take
+ * enquiries through a booking widget or an appointments form.
+ */
+export const WEB_LEAD_EVIDENCE_KINDS = ["MEASURED", "REPORTED", "HYPOTHESIS"] as const;
+
+export type WebLeadEvidenceKind = (typeof WEB_LEAD_EVIDENCE_KINDS)[number];
+
 export type WebLeadService = (typeof WEB_LEAD_SERVICES)[number];
 
 const FIELD_LIMITS = {
@@ -30,6 +40,8 @@ const FIELD_LIMITS = {
   contactPhone: 40,
   country: 80,
   service: 32,
+  evidenceKind: 16,
+  evidenceVerifiedAt: 32,
 } as const;
 
 type WebLeadField = keyof typeof FIELD_LIMITS;
@@ -40,6 +52,8 @@ export const WEB_LEAD_REQUIRED_FIELDS: readonly WebLeadField[] = [
   "sourceUrl",
   "sourceTitle",
   "evidence",
+  "evidenceKind",
+  "evidenceVerifiedAt",
   "nextAction",
 ];
 
@@ -57,6 +71,9 @@ export interface WebLeadInput {
   sourceUrl: string;
   sourceTitle: string;
   evidence: string;
+  evidenceKind: WebLeadEvidenceKind;
+  /** ISO date (YYYY-MM-DD) the evidence was last observed on the live site. */
+  evidenceVerifiedAt: string;
   nextAction: string;
   contactName?: string;
   contactEmail?: string;
@@ -145,6 +162,22 @@ function validateLead(raw: unknown, index: number): { lead?: WebLeadInput; error
       values.contactEmail = values.contactEmail.toLowerCase();
     }
   }
+  if (values.evidenceKind !== undefined &&
+      !(WEB_LEAD_EVIDENCE_KINDS as readonly string[]).includes(values.evidenceKind)) {
+    errors.push({
+      index,
+      field: "evidenceKind",
+      message: `Must be one of ${WEB_LEAD_EVIDENCE_KINDS.join(", ")}.`,
+    });
+  }
+  if (values.evidenceVerifiedAt !== undefined) {
+    const at = values.evidenceVerifiedAt;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(at) || Number.isNaN(Date.parse(at))) {
+      errors.push({ index, field: "evidenceVerifiedAt", message: "Must be a YYYY-MM-DD date." });
+    } else if (Date.parse(at) > Date.now() + 24 * 60 * 60 * 1000) {
+      errors.push({ index, field: "evidenceVerifiedAt", message: "Cannot be in the future." });
+    }
+  }
   if (values.service !== undefined && !(WEB_LEAD_SERVICES as readonly string[]).includes(values.service)) {
     errors.push({
       index,
@@ -161,6 +194,8 @@ function validateLead(raw: unknown, index: number): { lead?: WebLeadInput; error
       sourceUrl: values.sourceUrl as string,
       sourceTitle: values.sourceTitle as string,
       evidence: values.evidence as string,
+      evidenceKind: values.evidenceKind as WebLeadEvidenceKind,
+      evidenceVerifiedAt: values.evidenceVerifiedAt as string,
       nextAction: values.nextAction as string,
       ...(values.contactName ? { contactName: values.contactName } : {}),
       ...(values.contactEmail ? { contactEmail: values.contactEmail } : {}),
@@ -237,11 +272,18 @@ export function matchesOrganization(
  * record can be audited without trusting the caller.
  */
 export function buildWebLeadSummary(lead: WebLeadInput): string {
+  const label =
+    lead.evidenceKind === "MEASURED"
+      ? "MEASURED on the live site"
+      : lead.evidenceKind === "REPORTED"
+        ? "REPORTED to us - not independently reproduced"
+        : "HYPOTHESIS - unverified, do not quote as fact";
   return [
     `Outbound research lead (${lead.company})`,
     `Website: ${lead.website}`,
     `Source: ${lead.sourceTitle} - ${lead.sourceUrl}`,
-    `Evidence: ${lead.evidence}`,
+    `Evidence (${label}, observed ${lead.evidenceVerifiedAt}): ${lead.evidence}`,
+    "Scope note: a missing /contact route is not evidence that the business cannot take enquiries.",
     `Next action: ${lead.nextAction}`,
   ].join("\n");
 }

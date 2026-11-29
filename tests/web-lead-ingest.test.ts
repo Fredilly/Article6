@@ -21,6 +21,8 @@ function lead(overrides: Record<string, unknown> = {}) {
     sourceUrl: "https://example.com/directory/gulf-power",
     sourceTitle: "Gulf industrial services directory",
     evidence: "Site lists 12 service pages but no AI-readable schema; competitors appear in AI answers.",
+    evidenceKind: "MEASURED",
+    evidenceVerifiedAt: "2026-11-29",
     nextAction: "Verify decision maker and send a short GEO audit.",
     ...overrides,
   };
@@ -168,4 +170,39 @@ test("route writes only through existing sales-store and sales-web-services func
   assert.doesNotMatch(route, /from "pg"/);
   assert.doesNotMatch(helpers, /from "pg"/);
   assert.doesNotMatch(helpers, /from "next"/);
+});
+
+test("evidenceKind must be one of the three labels", () => {
+  const result = validateWebLeadBatch({ leads: [lead({ evidenceKind: "GUESS" })] });
+  assert.strictEqual(result.ok, false);
+  if (!result.ok) assert.deepStrictEqual(fields(result.errors), ["0:evidenceKind"]);
+});
+
+test("evidenceKind is required — an unlabelled claim is refused", () => {
+  const result = validateWebLeadBatch({ leads: [lead({ evidenceKind: undefined })] });
+  assert.strictEqual(result.ok, false);
+  if (!result.ok) assert.deepStrictEqual(fields(result.errors), ["0:evidenceKind"]);
+});
+
+test("evidenceVerifiedAt must be a date, not a timestamp, and not in the future", () => {
+  const bad = validateWebLeadBatch({ leads: [lead({ evidenceVerifiedAt: "29/11/2026" })] });
+  assert.strictEqual(bad.ok, false);
+  const future = validateWebLeadBatch({ leads: [lead({ evidenceVerifiedAt: "2099-01-01" })] });
+  assert.strictEqual(future.ok, false);
+  if (!future.ok) assert.deepStrictEqual(fields(future.errors), ["0:evidenceVerifiedAt"]);
+});
+
+test("summary labels a hypothesis as unverified and separates the contact-route claim", () => {
+  const summary = buildWebLeadSummary(
+    lead({ evidenceKind: "HYPOTHESIS", evidenceVerifiedAt: "2026-11-20" }) as never,
+  );
+  assert.match(summary, /HYPOTHESIS/);
+  assert.match(summary, /observed 2026-11-20/);
+  assert.match(summary, /not evidence that the business cannot take enquiries/);
+});
+
+test("summary states the evidence date, which is what lastVerifiedAt must carry", () => {
+  const summary = buildWebLeadSummary(lead() as never);
+  assert.match(summary, /MEASURED on the live site/);
+  assert.match(summary, /observed 2026-11-29/);
 });
